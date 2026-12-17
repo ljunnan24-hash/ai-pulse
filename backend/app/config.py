@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -162,6 +162,10 @@ class Settings(BaseSettings):
 
     # 周刊邮件追踪：HMAC 签名 token；为空则不注入像素与重定向链接
     tracking_hmac_secret: str = ""
+
+    # PostHog analytics. Left unset (None) when unconfigured so the app boots and skips client creation.
+    posthog_project_token: Optional[str] = None
+    posthog_host: str = "https://us.i.posthog.com"
 
     # Admin auth
     admin_jwt_secret: str = ""

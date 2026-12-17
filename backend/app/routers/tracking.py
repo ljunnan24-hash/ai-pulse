@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.database import get_db
 from app.models import WeeklyClickLog
+from app.services.analytics import capture_event
 from app.services.publish_weekly_page import weekly_main_link_prefix
 from app.services.tracking_tokens import sign_tracking_payload, verify_tracking_token
 
@@ -116,6 +117,11 @@ def track_go(request: Request, t: str, db: Session = Depends(get_db)) -> Redirec
         )
     )
     db.commit()
+    capture_event(
+        request,
+        "digest_link_clicked",
+        {"click_target": "weekly_main" if kind == "weekly_main" else "top3", "top3_slot": top3_slot},
+    )
 
     if kind == "weekly_main":
         exp = int(p.get("exp") or 0)

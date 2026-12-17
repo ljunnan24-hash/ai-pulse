@@ -11,6 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from posthog import identify_context
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, update, and_
 from sqlalchemy.orm import Session
@@ -19,6 +20,8 @@ from app.config import get_settings
 from app.database import get_db
 from app.models import AdminUser, Subscriber, SendLog, SubscriberStatus, WeeklyIssue, IssueStatus
 from app.routers.api import _fresh_tokens  # reuse collision-safe token generation
+from app.services.analytics import capture_event
+from app.services.posthog_logs import ph_logger
 from app.services.email_service import send_email
 from app.services.digest_builder import append_subscription_footer
 from app.services.email_notification import try_render_stored_notification
@@ -219,6 +222,11 @@ def require_admin(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="Invalid or expired token.")
     if payload.get("typ") != "admin":
         raise HTTPException(status_code=401, detail="Invalid token type.")
+    # Attribute everything this request reports (events and errors) to the admin's stable id.
+    # PosthogASGIMiddleware already opened the request context; this identifies it.
+    admin_sub = str(payload.get("sub") or "").strip()
+    if admin_sub:
+        identify_context(admin_sub)
     return payload
 
 
@@ -244,6 +252,15 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)) -> Tok
     now = datetime.now(timezone.utc)
     db.execute(update(AdminUser).where(AdminUser.id == u.id).values(last_login_at=now))
     db.commit()
+
+    # Login is the one admin request without a bearer token yet: identify the request context here
+    # and set person properties (PII such as username lives on the person, not on events).
+    identify_context(str(u.id))
+    posthog_client = getattr(request.app.state, "posthog", None)
+    if posthog_client is not None:
+        posthog_client.set(distinct_id=str(u.id), properties={"username": u.username, "is_admin": True})
+
+    capture_event(request, "admin_logged_in")
 
     token, exp_seconds = _issue_jwt(admin_id=u.id, username=u.username)
     return TokenOut(access_token=token, expires_in=exp_seconds)
@@ -375,6 +392,7 @@ def list_subscribers(
 
 @router.get("/subscribers/export.csv")
 def export_subscribers_csv(
+    request: Request,
     status: str | None = None,
     keyword: str | None = None,
     payload: dict[str, Any] = Depends(require_admin),
@@ -386,6 +404,11 @@ def export_subscribers_csv(
     stmt = select(Subscriber).order_by(Subscriber.created_at.desc())
     if ss in {SubscriberStatus.active.value, SubscriberStatus.pending.value, SubscriberStatus.unsubscribed.value}:
         stmt = stmt.where(Subscriber.status == ss)
+    capture_event(
+        request,
+        "admin_subscribers_exported",
+        {"status_filter": ss or "all", "has_keyword_filter": bool(kw)},
+    )
 
     def gen():
         # UTF-8 BOM for Excel
@@ -449,6 +472,7 @@ def get_subscriber(
 
 @router.post("/subscribers/by-id/{subscriber_id}/unsubscribe")
 def admin_unsubscribe(
+    request: Request,
     subscriber_id: int,
     payload: dict[str, Any] = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -459,13 +483,16 @@ def admin_unsubscribe(
         raise HTTPException(status_code=404, detail="Subscriber not found.")
     if sub.status == SubscriberStatus.unsubscribed.value:
         return {"ok": True}
+    previous_status = str(sub.status)
     db.execute(update(Subscriber).where(Subscriber.id == subscriber_id).values(status=SubscriberStatus.unsubscribed.value))
     db.commit()
+    capture_event(request, "admin_subscriber_unsubscribed", {"previous_status": previous_status})
     return {"ok": True}
 
 
 @router.post("/subscribers/by-id/{subscriber_id}/resend-confirmation")
 def admin_resend_confirmation(
+    request: Request,
     subscriber_id: int,
     payload: dict[str, Any] = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -514,11 +541,13 @@ def admin_resend_confirmation(
     except Exception as exc:
         logger.exception("admin resend confirmation failed")
         raise HTTPException(status_code=500, detail="邮件发送失败，请查看服务器日志。") from exc
+    capture_event(request, "admin_confirmation_resent")
     return {"ok": True}
 
 
 @router.post("/subscribers/by-id/{subscriber_id}/resend-latest-weekly")
 def admin_resend_latest_weekly(
+    request: Request,
     subscriber_id: int,
     payload: dict[str, Any] = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -570,6 +599,9 @@ def admin_resend_latest_weekly(
     except Exception as exc:
         logger.exception("admin resend weekly failed")
         raise HTTPException(status_code=500, detail="补发失败（渲染或发信异常），请查看服务器日志。") from exc
+
+    capture_event(request, "admin_weekly_digest_resent", {"mode": str(sub.mode)})
+    ph_logger.info("admin_weekly_digest_resent", extra={"mode": str(sub.mode)})
 
     # Log as manual resend (best-effort)
     try:

@@ -9,12 +9,14 @@ import hashlib
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
 
 from app.config import get_settings
 from app.models import GlobalEvent
+from app.services.llm_observability import capture_generation, new_trace_id
 
 _log = logging.getLogger("uvicorn.error")
 
@@ -87,10 +89,38 @@ def translate_canonical_title_en_to_zh(title_en: str, *, timeout_s: float = 45.0
         "Authorization": f"Bearer {settings.effective_llm_api_key}",
         "Content-Type": "application/json",
     }
-    with httpx.Client(timeout=timeout_s) as client:
-        r = client.post(url, headers=headers, json=payload)
-        r.raise_for_status()
-        data = r.json()
+    trace_id = new_trace_id()
+    t0 = time.monotonic()
+    try:
+        with httpx.Client(timeout=timeout_s) as client:
+            r = client.post(url, headers=headers, json=payload)
+            r.raise_for_status()
+            data = r.json()
+    except Exception as exc:
+        capture_generation(
+            span_name="translate_title_en_to_zh",
+            trace_id=trace_id,
+            model=settings.effective_llm_model,
+            base_url=settings.effective_llm_api_base,
+            messages=payload["messages"],
+            payload=payload,
+            response=None,
+            latency_s=time.monotonic() - t0,
+            error=exc,
+            http_status=exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None,
+        )
+        raise
+    capture_generation(
+        span_name="translate_title_en_to_zh",
+        trace_id=trace_id,
+        model=settings.effective_llm_model,
+        base_url=settings.effective_llm_api_base,
+        messages=payload["messages"],
+        payload=payload,
+        response=data,
+        latency_s=time.monotonic() - t0,
+        http_status=r.status_code,
+    )
     content = data["choices"][0]["message"]["content"]
     out = (content or "").strip()
     out = out.strip('"').strip("'").strip()

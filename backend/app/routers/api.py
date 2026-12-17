@@ -15,6 +15,8 @@ from app.config import get_settings
 from app.database import get_db
 from app.models import SendLog, Subscriber, SubscriberStatus, WeeklyIssue, IssueStatus
 from app.schemas import SubscribeIn, SubscribeOut, ManageUpdateIn
+from app.services.analytics import capture_event
+from app.services.posthog_logs import ph_logger
 from app.services.digest_builder import append_subscription_footer
 from app.services.email_notification import try_render_stored_notification
 from app.services.email_service import send_email
@@ -148,6 +150,11 @@ def subscribe(body: SubscribeIn, request: Request, db: Session = Depends(get_db)
             except Exception:
                 raise HTTPException(status_code=503, detail="Mail service unavailable. Check SMTP configuration.")
 
+            capture_event(
+                request,
+                "subscription_requested",
+                {"mode": body.mode, "keyword_count": len(kws), "signup_state": "pending_resend"},
+            )
             return SubscribeOut()
         # unsubscribed -> allow resubscribe (update in place to avoid FK/history issues)
         confirm_t, unsub_t, manage_t = _fresh_tokens(db)
@@ -188,6 +195,11 @@ def subscribe(body: SubscribeIn, request: Request, db: Session = Depends(get_db)
         except Exception:
             raise HTTPException(status_code=503, detail="Mail service unavailable. Check SMTP configuration.")
 
+        capture_event(
+            request,
+            "subscription_requested",
+            {"mode": body.mode, "keyword_count": len(kws), "signup_state": "resubscribe"},
+        )
         return SubscribeOut()
 
     confirm_t, unsub_t, manage_t = _fresh_tokens(db)
@@ -226,11 +238,17 @@ def subscribe(body: SubscribeIn, request: Request, db: Session = Depends(get_db)
         db.commit()
         raise HTTPException(status_code=503, detail="Mail service unavailable. Check SMTP configuration.")
 
+    capture_event(
+        request,
+        "subscription_requested",
+        {"mode": body.mode, "keyword_count": len(kws), "signup_state": "new"},
+    )
     return SubscribeOut()
 
 
 @router.get("/confirm")
 def confirm(
+    request: Request,
     token: str,
     email: str = Query(min_length=3),
     db: Session = Depends(get_db),
@@ -281,6 +299,19 @@ def confirm(
         .values(status=SubscriberStatus.active.value, confirmed_at=now)
     )
     db.commit()
+    try:
+        confirmed_kw_count = len(json.loads(confirmed_keywords_json or "[]"))
+    except Exception:
+        confirmed_kw_count = 0
+    capture_event(
+        request,
+        "subscription_confirmed",
+        {"mode": confirmed_mode, "keyword_count": confirmed_kw_count},
+    )
+    ph_logger.info(
+        "subscription_confirmed",
+        extra={"mode": confirmed_mode, "keyword_count": confirmed_kw_count},
+    )
 
     # Send latest ready digest to THIS confirmed email only (deduped per issue+email).
     issue = (
@@ -372,7 +403,7 @@ def confirm(
 
 
 @router.get("/resend_latest")
-def resend_latest(token: str, db: Session = Depends(get_db)):
+def resend_latest(request: Request, token: str, db: Session = Depends(get_db)):
     """
     Explicitly re-send the latest ready digest to the subscriber identified by manage_token.
     This avoids "sending to the wrong person" by binding the action to a per-subscriber token.
@@ -430,6 +461,7 @@ def resend_latest(token: str, db: Session = Depends(get_db)):
                 )
                 db.execute(insert(SendLog).values(subscriber_id=sub.id, issue_id=issue.id, kind=k))
                 db.commit()
+                capture_event(request, "latest_digest_resent", {"issue_key": issue_key, "mode": target_mode})
             else:
                 logger.warning(
                     "resend_latest skip: no valid email_payload (email=%s issue_id=%s)",
@@ -487,16 +519,23 @@ def _unsubscribe_redirect(ok: bool) -> RedirectResponse:
 
 
 @router.get("/unsubscribe")
-def unsubscribe_get(token: str, db: Session = Depends(get_db)):
-    return _unsubscribe_redirect(_perform_unsubscribe(db, token))
+def unsubscribe_get(request: Request, token: str, db: Session = Depends(get_db)):
+    ok = _perform_unsubscribe(db, token)
+    if ok:
+        capture_event(request, "subscription_unsubscribed", {"method": "link"})
+    return _unsubscribe_redirect(ok)
 
 
 @router.post("/unsubscribe")
 def unsubscribe_post(
+    request: Request,
     token: str = Query(..., min_length=1),
     db: Session = Depends(get_db),
     list_unsubscribe: str | None = Form(default=None),
 ):
     # RFC 8058：正文常为 List-Unsubscribe=One-Click；退订凭 URL 中的 token 即可。
     _ = list_unsubscribe
-    return _unsubscribe_redirect(_perform_unsubscribe(db, token))
+    ok = _perform_unsubscribe(db, token)
+    if ok:
+        capture_event(request, "subscription_unsubscribed", {"method": "one_click"})
+    return _unsubscribe_redirect(ok)

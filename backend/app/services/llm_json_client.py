@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
+from app.services.llm_observability import capture_generation, new_trace_id
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -72,6 +73,9 @@ class LlmJsonClient:
 
         last_decode_error: json.JSONDecodeError | None = None
         user_round = user
+        # One trace per complete_json call (or per enclosing llm_trace pipeline run).
+        trace_id = new_trace_id()
+        api_base = self.settings.effective_llm_api_base
         for attempt in range(max(0, int(json_retries)) + 1):
             payload: dict[str, Any] = {
                 "model": self.settings.effective_llm_model,
@@ -96,13 +100,36 @@ class LlmJsonClient:
             }
             data: dict[str, Any] | None = None
             for http_try in range(3):
+                t0 = time.monotonic()
                 try:
                     with httpx.Client(timeout=timeout_s) as client:
                         r = client.post(url, headers=headers, json=payload)
                     r.raise_for_status()
                     data = r.json()
+                    capture_generation(
+                        span_name="llm_complete_json",
+                        trace_id=trace_id,
+                        model=self.settings.effective_llm_model,
+                        base_url=api_base,
+                        messages=payload["messages"],
+                        payload=payload,
+                        response=data,
+                        latency_s=time.monotonic() - t0,
+                        http_status=r.status_code,
+                    )
                     break
                 except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.RemoteProtocolError) as exc:
+                    capture_generation(
+                        span_name="llm_complete_json",
+                        trace_id=trace_id,
+                        model=self.settings.effective_llm_model,
+                        base_url=api_base,
+                        messages=payload["messages"],
+                        payload=payload,
+                        response=None,
+                        latency_s=time.monotonic() - t0,
+                        error=exc,
+                    )
                     if http_try == 2:
                         raise
                     logger.warning(
@@ -111,6 +138,20 @@ class LlmJsonClient:
                         http_try + 1,
                     )
                     time.sleep(2 * (http_try + 1))
+                except httpx.HTTPStatusError as exc:
+                    capture_generation(
+                        span_name="llm_complete_json",
+                        trace_id=trace_id,
+                        model=self.settings.effective_llm_model,
+                        base_url=api_base,
+                        messages=payload["messages"],
+                        payload=payload,
+                        response=None,
+                        latency_s=time.monotonic() - t0,
+                        error=exc,
+                        http_status=exc.response.status_code,
+                    )
+                    raise
             assert data is not None
 
             content = data["choices"][0]["message"]["content"]

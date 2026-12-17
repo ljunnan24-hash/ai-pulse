@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any
 
 import httpx
 
 from app.config import get_settings
+from app.services.llm_observability import capture_generation, new_trace_id
 from app.services.payload_schema import finalize_payload_v3
 
 
@@ -85,10 +87,38 @@ def summarize_items(items: list[dict[str, Any]]) -> dict[str, Any]:
         "Authorization": f"Bearer {settings.effective_llm_api_key}",
         "Content-Type": "application/json",
     }
-    with httpx.Client(timeout=120.0) as client:
-        r = client.post(url, headers=headers, json=payload)
-        r.raise_for_status()
-        data = r.json()
+    trace_id = new_trace_id()
+    t0 = time.monotonic()
+    try:
+        with httpx.Client(timeout=120.0) as client:
+            r = client.post(url, headers=headers, json=payload)
+            r.raise_for_status()
+            data = r.json()
+    except Exception as exc:
+        capture_generation(
+            span_name="summarize_items",
+            trace_id=trace_id,
+            model=settings.effective_llm_model,
+            base_url=settings.effective_llm_api_base,
+            messages=payload["messages"],
+            payload=payload,
+            response=None,
+            latency_s=time.monotonic() - t0,
+            error=exc,
+            http_status=exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None,
+        )
+        raise
+    capture_generation(
+        span_name="summarize_items",
+        trace_id=trace_id,
+        model=settings.effective_llm_model,
+        base_url=settings.effective_llm_api_base,
+        messages=payload["messages"],
+        payload=payload,
+        response=data,
+        latency_s=time.monotonic() - t0,
+        http_status=r.status_code,
+    )
 
     content = data["choices"][0]["message"]["content"]
     parsed = _extract_json_block(content)

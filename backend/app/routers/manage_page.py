@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Subscriber, SubscriberStatus
+from app.services.analytics import capture_event
 
 router = APIRouter(tags=["manage"])
 
@@ -41,6 +42,7 @@ def manage_form(request: Request, token: str, db: Session = Depends(get_db)):
 
 @router.post("/manage/{token}")
 def manage_save(
+    request: Request,
     token: str,
     mode: str = Form(...),
     keywords: str = Form(""),
@@ -64,6 +66,7 @@ def manage_save(
         .values(mode=mode, keywords_json=json.dumps(parts, ensure_ascii=False))
     )
     db.commit()
+    capture_event(request, "subscription_preferences_updated", {"mode": mode, "keyword_count": len(parts)})
     from app.config import get_settings
 
     settings = get_settings()

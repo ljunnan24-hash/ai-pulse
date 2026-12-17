@@ -1,23 +1,68 @@
+import atexit
+import logging
 from contextlib import asynccontextmanager
+from typing import Optional
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from posthog import Posthog
+from posthog.integrations.asgi import PosthogASGIMiddleware
 
 from app.config import get_settings
 from app.database import Base, engine
 from app.routers import admin_deploy, admin_site_ops, admin_sources, analytics_public, api, feedback_public, manage_page, rankings_public, seo, tracking, weekly_json, weekly_public
 from app.routers import admin as admin_router
+from app.services.llm_observability import set_shared_client
+from app.services.posthog_logs import ph_logger, setup_posthog_logs, shutdown_posthog_logs
+
+
+logger = logging.getLogger("uvicorn.error")
+_settings = get_settings()
+
+# Build the PostHog client at app build time (middleware cannot be added once the app starts),
+# only when a token is configured; otherwise leave it None and keep the app running.
+_posthog_token = (_settings.posthog_project_token or "").strip()
+posthog_client: Optional[Posthog]
+if _posthog_token:
+    posthog_client = Posthog(
+        _posthog_token,
+        host=_settings.posthog_host,
+        enable_exception_autocapture=True,
+    )
+    atexit.register(posthog_client.shutdown)
+    # Reuse this client for AI Observability ($ai_generation) captures from LLM service calls.
+    set_shared_client(posthog_client)
+    # Export only lines written to ph_logger to PostHog Logs (non-blocking batch exporter).
+    setup_posthog_logs(_posthog_token, _settings.posthog_host)
+else:
+    posthog_client = None
+    logger.warning(
+        "POSTHOG_PROJECT_TOKEN variable required by PostHog is missing or un-configured, "
+        "this causes events to be silently missed. This error stops appearing once POSTHOG_PROJECT_TOKEN is configured"
+    )
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ph_logger.info("api_started", extra={"posthog_enabled": posthog_client is not None})
     yield
+    ph_logger.info("api_shutting_down")
+    shutdown_posthog_logs()
+    # Flush queued events before exit without failing shutdown on network errors.
+    if posthog_client is not None:
+        try:
+            posthog_client.flush()
+        except Exception:
+            pass
 
 
 app = FastAPI(title="AI Pulse API", lifespan=lifespan)
+app.state.posthog = posthog_client
 
-_settings = get_settings()
+if posthog_client is not None:
+    app.add_middleware(PosthogASGIMiddleware, client=posthog_client)
+
 _origins = [
     _settings.frontend_url.rstrip("/"),
     _settings.admin_frontend_url.rstrip("/") if _settings.admin_frontend_url else "",
