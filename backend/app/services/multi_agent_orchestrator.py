@@ -28,6 +28,7 @@ from app.services.email_notification import format_email_validation_errors, vali
 from app.services.publish_weekly_page import publish_weekly_report, weekly_report_public_url
 from app.services.digest_builder import build_payload_from_raw_items
 from app.services.llm_json_client import LlmJsonClient
+from app.services.llm_observability import llm_trace
 from app.services.payload_schema import finalize_payload_v3, format_errors, validate_payload
 from app.services.phase35_compat import (
     apply_locked_top3_merge_judgments,
@@ -268,6 +269,25 @@ class MultiAgentOrchestrator:
         self.llm = LlmJsonClient()
 
     def build(
+        self,
+        *,
+        raw_items: list[Any],
+        top_n: int = 20,
+        weekly_main_link: str | None = None,
+        report_date: date | None = None,
+        db: Session | None = None,
+    ) -> MultiAgentResult:
+        # One AI Observability trace per digest build: every agent call below shares it.
+        with llm_trace("weekly_digest_multi_agent"):
+            return self._build(
+                raw_items=raw_items,
+                top_n=top_n,
+                weekly_main_link=weekly_main_link,
+                report_date=report_date,
+                db=db,
+            )
+
+    def _build(
         self,
         *,
         raw_items: list[Any],

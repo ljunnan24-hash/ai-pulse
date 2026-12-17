@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import UserFeedback
+from app.services.analytics import capture_event
 from app.services.site_identity import enforce_sliding_limit, ip_hash_from_request
 
 router = APIRouter(prefix="/api", tags=["feedback"])
@@ -75,4 +76,9 @@ def post_feedback(
         db.rollback()
         raise HTTPException(status_code=503, detail="暂时无法保存，请稍后重试。") from exc
 
+    capture_event(
+        request,
+        "feedback_submitted",
+        {"content_length": len(content), "has_contact": contact is not None, "has_source_page": src is not None},
+    )
     return {"ok": True}
